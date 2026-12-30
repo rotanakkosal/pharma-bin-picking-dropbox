@@ -27,6 +27,14 @@ TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 
 INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://127.0.0.1:8100").rstrip("/")
+
+# Datasets captured at a fixed station: "dataset:rig,dataset:rig". For these the
+# inference server aligns the depth, checks the view and picks from the source
+# bin only. Empty = off (every upload is processed the same way as before).
+RIG_BY_DATASET = dict(
+    item.strip().split(":", 1)
+    for item in os.environ.get("RIG_BY_DATASET", "").split(",") if ":" in item
+)
 INFERENCE_TIMEOUT = float(os.environ.get("INFERENCE_TIMEOUT", "30"))
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 OVERLAY_SUFFIX = "_overlay.png"
@@ -188,7 +196,7 @@ def _pair_rgb_depth(
 
 
 async def _run_inference(
-    rgb_path: Path, depth_path: Optional[Path] = None
+    rgb_path: Path, depth_path: Optional[Path] = None, rig: Optional[str] = None
 ) -> Optional[dict]:
     """POST RGB (and optional depth) to the inference service.
 
@@ -212,10 +220,12 @@ async def _run_inference(
             depth_path.name, depth_path.read_bytes(), "application/octet-stream",
         )
 
+    data = {"rig": rig} if rig else None
+
     # 1) PNG overlay — the primary artifact (browser preview).
     overlay_path = rgb_path.parent / (rgb_path.stem + OVERLAY_SUFFIX)
     try:
-        resp = await _http_client.post(f"{INFERENCE_URL}/grasp", files=files)
+        resp = await _http_client.post(f"{INFERENCE_URL}/grasp", files=files, data=data)
         resp.raise_for_status()
     except (httpx.HTTPError, httpx.TimeoutException) as exc:
         log.warning(
@@ -234,7 +244,7 @@ async def _run_inference(
     # 2) Grasp JSON — bonus artifact; its failure doesn't sink the overlay.
     grasp_json_path: Optional[Path] = None
     try:
-        jresp = await _http_client.post(f"{INFERENCE_URL}/grasp_json", files=files)
+        jresp = await _http_client.post(f"{INFERENCE_URL}/grasp_json", files=files, data=data)
         jresp.raise_for_status()
         grasp_json_path = rgb_path.parent / (rgb_path.stem + GRASP_JSON_SUFFIX)
         grasp_json_path.write_bytes(jresp.content)
@@ -533,8 +543,10 @@ async def _do_upload(
     ]
     overlays: dict[Path, Path] = {}
     grasp_jsons: dict[Path, Path] = {}
+    # Match on the name the caller asked for: `dest` may carry a _2 suffix.
+    rig = RIG_BY_DATASET.get(dataset)
     for rgb, depth in pairs_to_infer:
-        res = await _run_inference(rgb, depth)
+        res = await _run_inference(rgb, depth, rig)
         if res is not None:
             if res.get("overlay") is not None:
                 overlays[rgb] = res["overlay"]
